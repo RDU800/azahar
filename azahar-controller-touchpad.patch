@@ -17,10 +17,10 @@ index 978afed..663f2e7 100644
       *
 diff --git a/src/android/app/src/main/java/org/citra/citra_emu/features/input/PadTouch.kt b/src/android/app/src/main/java/org/citra/citra_emu/features/input/PadTouch.kt
 new file mode 100644
-index 0000000..37f44f6
+index 0000000..b3316bb
 --- /dev/null
 +++ b/src/android/app/src/main/java/org/citra/citra_emu/features/input/PadTouch.kt
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,110 @@
 +// Copyright Citra Emulator Project / Azahar Emulator Project
 +// Licensed under GPLv3 or any later version
 +// Refer to the LICENSE.txt file included.
@@ -33,6 +33,7 @@ index 0000000..37f44f6
 +import android.view.MotionEvent
 +import android.view.View
 +import android.view.ViewGroup
++import androidx.preference.PreferenceManager
 +import org.citra.citra_emu.NativeLibrary
 +
 +/** Uses a controller touchpad as the 3DS touchscreen. */
@@ -40,6 +41,7 @@ index 0000000..37f44f6
 +    private var x = 0.5f
 +    private var y = 0.5f
 +    private var pressing = false
++    private val preferences = PreferenceManager.getDefaultSharedPreferences(target.context)
 +    var enabled = true
 +        set(value) {
 +            field = value
@@ -107,7 +109,7 @@ index 0000000..37f44f6
 +        }
 +
 +        val clicked = event.buttonState and MotionEvent.BUTTON_PRIMARY != 0
-+        val press = clicked || (DIRECT_TOUCH && isPad && !lifted)
++        val press = clicked || (isPad && !lifted && preferences.getBoolean(PREF_TOUCH_ON_CONTACT, false))
 +        if (!press) lift()
 +        val position = NativeLibrary.onPadTouch(x, y, press)
 +        if (position == null) {
@@ -123,12 +125,81 @@ index 0000000..37f44f6
 +    }
 +
 +    companion object {
-+        /** true: a resting finger touches the screen. false: click the pad to touch. */
-+        private const val DIRECT_TOUCH = false
++        /** On: a finger on the pad touches the screen. Off: click the pad to touch. */
++        const val PREF_TOUCH_ON_CONTACT = "PadTouchOnContact"
 +        private const val MOUSE_WIDTH = 600f
 +        private const val MOUSE_HEIGHT = 450f
 +    }
 +}
+diff --git a/src/android/app/src/main/java/org/citra/citra_emu/features/settings/model/view/SwitchSetting.kt b/src/android/app/src/main/java/org/citra/citra_emu/features/settings/model/view/SwitchSetting.kt
+index f4d5da7..a19d2eb 100644
+--- a/src/android/app/src/main/java/org/citra/citra_emu/features/settings/model/view/SwitchSetting.kt
++++ b/src/android/app/src/main/java/org/citra/citra_emu/features/settings/model/view/SwitchSetting.kt
+@@ -20,10 +20,14 @@ class SwitchSetting(
+     private val getValue: (() -> Boolean)? = null,
+     private val setValue: ((Boolean) -> Unit)? = null,
+     @StringRes override var disabledMessage: Int =
+-        R.string.setting_disabled_description_incompatible_setting
++        R.string.setting_disabled_description_incompatible_setting,
++    private val runtimeEditable: Boolean = false
+ ) : SettingsItem(setting, titleId, descriptionId) {
+     override val type = TYPE_SWITCH
+ 
++    override val isEditable: Boolean
++        get() = runtimeEditable || super.isEditable
++
+     val isChecked: Boolean
+         get() {
+             if (getValue != null) {
+diff --git a/src/android/app/src/main/java/org/citra/citra_emu/features/settings/ui/SettingsFragmentPresenter.kt b/src/android/app/src/main/java/org/citra/citra_emu/features/settings/ui/SettingsFragmentPresenter.kt
+index d3336d5..ffec03f 100644
+--- a/src/android/app/src/main/java/org/citra/citra_emu/features/settings/ui/SettingsFragmentPresenter.kt
++++ b/src/android/app/src/main/java/org/citra/citra_emu/features/settings/ui/SettingsFragmentPresenter.kt
+@@ -23,6 +23,7 @@ import org.citra.citra_emu.display.ScreenLayout
+ import org.citra.citra_emu.display.StereoMode
+ import org.citra.citra_emu.display.StereoWhichDisplay
+ import org.citra.citra_emu.features.input.GamepadHelper
++import org.citra.citra_emu.features.input.PadTouch
+ import org.citra.citra_emu.features.settings.model.BooleanSetting
+ import org.citra.citra_emu.features.settings.model.CitraSettings
+ import org.citra.citra_emu.features.settings.model.FloatSetting
+@@ -846,6 +847,22 @@ class SettingsFragmentPresenter(
+                 )
+             )
+ 
++            add(
++                SwitchSetting(
++                    editingSettings,
++                    null,
++                    R.string.pad_touch_on_contact,
++                    R.string.pad_touch_on_contact_description,
++                    getValue = {
++                        preferences.getBoolean(PadTouch.PREF_TOUCH_ON_CONTACT, false)
++                    },
++                    setValue = {
++                        preferences.edit().putBoolean(PadTouch.PREF_TOUCH_ON_CONTACT, it).apply()
++                    },
++                    runtimeEditable = true
++                )
++            )
++
+             add(HeaderSetting(R.string.generic_buttons))
+             GamepadHelper.buttonKeys.forEachIndexed { i: Int, setting: InputMappingSetting ->
+                 add(InputBindingSetting(setting, editingSettings, GamepadHelper.buttonTitles[i]))
+diff --git a/src/android/app/src/main/java/org/citra/citra_emu/features/settings/ui/viewholder/SwitchSettingViewHolder.kt b/src/android/app/src/main/java/org/citra/citra_emu/features/settings/ui/viewholder/SwitchSettingViewHolder.kt
+index 501d33f..a367ad0 100644
+--- a/src/android/app/src/main/java/org/citra/citra_emu/features/settings/ui/viewholder/SwitchSettingViewHolder.kt
++++ b/src/android/app/src/main/java/org/citra/citra_emu/features/settings/ui/viewholder/SwitchSettingViewHolder.kt
+@@ -52,7 +52,8 @@ class SwitchSettingViewHolder(val binding: ListItemSettingSwitchBinding, adapter
+ 
+     override fun onLongClick(clicked: View): Boolean {
+         if (setting.isActive) {
+-            return adapter.onLongClick(setting.setting!!, bindingAdapterPosition)
++            val backing = setting.setting ?: return false
++            return adapter.onLongClick(backing, bindingAdapterPosition)
+         } else {
+             adapter.onClickDisabledSetting(!setting.isEditable, setting.disabledMessage)
+         }
 diff --git a/src/android/app/src/main/java/org/citra/citra_emu/fragments/EmulationFragment.kt b/src/android/app/src/main/java/org/citra/citra_emu/fragments/EmulationFragment.kt
 index 096174d..6720c8e 100644
 --- a/src/android/app/src/main/java/org/citra/citra_emu/fragments/EmulationFragment.kt
@@ -214,3 +285,15 @@ index 7a4bc62..8df6e98 100644
  void Java_org_citra_citra_1emu_NativeLibrary_onTouchMoved([[maybe_unused]] JNIEnv* env,
                                                            [[maybe_unused]] jobject obj, jfloat x,
                                                            jfloat y) {
+diff --git a/src/android/app/src/main/res/values/strings.xml b/src/android/app/src/main/res/values/strings.xml
+index 9310120..deab652 100644
+--- a/src/android/app/src/main/res/values/strings.xml
++++ b/src/android/app/src/main/res/values/strings.xml
+@@ -1151,4 +1151,6 @@
+     <string name="update_check_channel_stable">Stable</string>
+     <string name="update_check_channel_prerelease">Prerelease</string>
+ 
++    <string name="pad_touch_on_contact">Tap controller touchpad to touch</string>
++    <string name="pad_touch_on_contact_description">On: a finger on the touchpad touches the screen. Off: click the touchpad to touch.</string>
+ </resources>
+  
