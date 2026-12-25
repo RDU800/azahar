@@ -1,6 +1,9 @@
 name: Touchpad APK
 on: workflow_dispatch
 
+permissions:
+  contents: write
+
 jobs:
   android:
     runs-on: ubuntu-latest
@@ -21,8 +24,13 @@ jobs:
           export NDK_CCACHE=$(which ccache)
           chmod +x ./gradlew
           JAVA_HOME=$JAVA_HOME_17_X64 ./gradlew assembleVanillaRelWithDebInfo
-      - uses: actions/upload-artifact@v7
-        with:
-          name: azahar-touchpad
-          path: src/android/app/build/outputs/apk/**/*.apk
-          if-no-files-found: error
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "touchpad-${{ github.run_number }}" \
+            src/android/app/build/outputs/apk/vanilla/relWithDebInfo/*.apk \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Azahar touchpad build ${{ github.run_number }}" \
+            --notes "Controller touchpad as 3DS touchscreen."
+           
