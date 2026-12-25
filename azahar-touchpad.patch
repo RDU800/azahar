@@ -1,0 +1,216 @@
+diff --git a/src/android/app/src/main/java/org/citra/citra_emu/NativeLibrary.kt b/src/android/app/src/main/java/org/citra/citra_emu/NativeLibrary.kt
+index 978afed..663f2e7 100644
+--- a/src/android/app/src/main/java/org/citra/citra_emu/NativeLibrary.kt
++++ b/src/android/app/src/main/java/org/citra/citra_emu/NativeLibrary.kt
+@@ -109,6 +109,12 @@ object NativeLibrary {
+      */
+     external fun onTouchMoved(xAxis: Float, yAxis: Float)
+ 
++    /**
++     * Maps a 0..1 position to the primary window's bottom screen and optionally touches it.
++     * Returns the window pixel [x, y], or null if the bottom screen isn't shown there.
++     */
++    external fun onPadTouch(x: Float, y: Float, pressed: Boolean): IntArray?
++
+     /**
+      * Handles touch events on the secondary display.
+      *
+diff --git a/src/android/app/src/main/java/org/citra/citra_emu/features/input/PadTouch.kt b/src/android/app/src/main/java/org/citra/citra_emu/features/input/PadTouch.kt
+new file mode 100644
+index 0000000..37f44f6
+--- /dev/null
++++ b/src/android/app/src/main/java/org/citra/citra_emu/features/input/PadTouch.kt
+@@ -0,0 +1,108 @@
++// Copyright Citra Emulator Project / Azahar Emulator Project
++// Licensed under GPLv3 or any later version
++// Refer to the LICENSE.txt file included.
++
++package org.citra.citra_emu.features.input
++
++import android.graphics.Color
++import android.graphics.drawable.GradientDrawable
++import android.view.InputDevice
++import android.view.MotionEvent
++import android.view.View
++import android.view.ViewGroup
++import org.citra.citra_emu.NativeLibrary
++
++/** Uses a controller touchpad as the 3DS touchscreen. */
++class PadTouch(private val target: View) : View.OnCapturedPointerListener {
++    private var x = 0.5f
++    private var y = 0.5f
++    private var pressing = false
++    var enabled = true
++        set(value) {
++            field = value
++            if (value) capture() else release()
++        }
++
++    private val size = (12 * target.resources.displayMetrics.density).toInt()
++    private val cursor = View(target.context).apply {
++        background = GradientDrawable().apply {
++            shape = GradientDrawable.OVAL
++            setColor(Color.argb(160, 255, 255, 255))
++            setStroke(2, Color.BLACK)
++        }
++        visibility = View.GONE
++    }
++
++    init {
++        (target.parent as ViewGroup).addView(cursor, size, size)
++        target.setOnCapturedPointerListener(this)
++        target.viewTreeObserver.addOnWindowFocusChangeListener { focused ->
++            if (focused) capture() else lift()
++        }
++        capture()
++    }
++
++    fun capture() {
++        target.post {
++            if (enabled && target.isShown && target.hasWindowFocus() && target.requestFocus()) {
++                target.requestPointerCapture()
++            }
++        }
++    }
++
++    private fun release() {
++        lift()
++        cursor.visibility = View.GONE
++        target.releasePointerCapture()
++    }
++
++    private fun lift() {
++        if (pressing) NativeLibrary.onTouchEvent(0f, 0f, false)
++        pressing = false
++    }
++
++    override fun onCapturedPointer(view: View, event: MotionEvent): Boolean {
++        if (!NativeLibrary.isRunning()) return false
++        val isPad = event.isFromSource(InputDevice.SOURCE_TOUCHPAD)
++        val lifted = event.actionMasked == MotionEvent.ACTION_UP ||
++            event.actionMasked == MotionEvent.ACTION_CANCEL
++
++        if (isPad) {
++            val device = event.device ?: return false
++            val rangeX = device.getMotionRange(MotionEvent.AXIS_X, InputDevice.SOURCE_TOUCHPAD)
++                ?: return false
++            val rangeY = device.getMotionRange(MotionEvent.AXIS_Y, InputDevice.SOURCE_TOUCHPAD)
++                ?: return false
++            if (rangeX.range <= 0f || rangeY.range <= 0f) return false
++            x = ((event.x - rangeX.min) / rangeX.range).coerceIn(0f, 1f)
++            y = ((event.y - rangeY.min) / rangeY.range).coerceIn(0f, 1f)
++        } else if (event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) {
++            x = (x + event.x / MOUSE_WIDTH).coerceIn(0f, 1f)
++            y = (y + event.y / MOUSE_HEIGHT).coerceIn(0f, 1f)
++        } else {
++            return false
++        }
++
++        val clicked = event.buttonState and MotionEvent.BUTTON_PRIMARY != 0
++        val press = clicked || (DIRECT_TOUCH && isPad && !lifted)
++        if (!press) lift()
++        val position = NativeLibrary.onPadTouch(x, y, press)
++        if (position == null) {
++            lift()
++            cursor.visibility = View.GONE
++            return true
++        }
++        pressing = press
++        cursor.translationX = position[0] - size / 2f
++        cursor.translationY = position[1] - size / 2f
++        cursor.visibility = View.VISIBLE
++        return true
++    }
++
++    companion object {
++        /** true: a resting finger touches the screen. false: click the pad to touch. */
++        private const val DIRECT_TOUCH = false
++        private const val MOUSE_WIDTH = 600f
++        private const val MOUSE_HEIGHT = 450f
++    }
++}
+diff --git a/src/android/app/src/main/java/org/citra/citra_emu/fragments/EmulationFragment.kt b/src/android/app/src/main/java/org/citra/citra_emu/fragments/EmulationFragment.kt
+index 096174d..6720c8e 100644
+--- a/src/android/app/src/main/java/org/citra/citra_emu/fragments/EmulationFragment.kt
++++ b/src/android/app/src/main/java/org/citra/citra_emu/fragments/EmulationFragment.kt
+@@ -66,6 +66,7 @@ import org.citra.citra_emu.display.ScreenAdjustmentUtil
+ import org.citra.citra_emu.display.ScreenLayout
+ import org.citra.citra_emu.display.SecondaryDisplayLayout
+ import org.citra.citra_emu.features.input.Hotkey
++import org.citra.citra_emu.features.input.PadTouch
+ import org.citra.citra_emu.features.settings.model.BooleanSetting
+ import org.citra.citra_emu.features.settings.model.CitraSettings
+ import org.citra.citra_emu.features.settings.model.IntSetting
+@@ -199,6 +200,7 @@ class EmulationFragment :
+             return
+         }
+         binding.surfaceEmulation.holder.addCallback(this)
++        val padTouch = PadTouch(binding.surfaceInputOverlay)
+         binding.doneControlConfig.setOnClickListener {
+             binding.doneControlConfig.visibility = View.GONE
+             binding.surfaceInputOverlay.setIsInEditMode(false)
+@@ -230,6 +232,7 @@ class EmulationFragment :
+                 binding.surfaceInputOverlay.isClickable = false
+                 binding.surfaceInputOverlay.isFocusable = false
+                 binding.surfaceInputOverlay.isFocusableInTouchMode = false
++                padTouch.enabled = false
+             }
+ 
+             override fun onDrawerClosed(drawerView: View) {
+@@ -238,6 +241,7 @@ class EmulationFragment :
+                 binding.surfaceInputOverlay.isFocusable = true
+                 binding.surfaceInputOverlay.isFocusableInTouchMode = true
+                 binding.surfaceInputOverlay.requestFocus()
++                padTouch.enabled = true
+                 if (drawerView == binding.inGameMenu) {
+                     binding.inGameMenu.menu.findItem(R.id.menu_secondary_screen_layout).isVisible =
+                         emulationActivity.secondaryDisplayManager.availableDisplays.isNotEmpty()
+@@ -493,6 +497,7 @@ class EmulationFragment :
+                         if (started) {
+                             ViewUtils.hideView(binding.loadingIndicator)
+                             ViewUtils.showView(binding.surfaceInputOverlay)
++                            padTouch.capture()
+                             binding.inGameMenu.menu.findItem(R.id.menu_emulation_savestates)
+                                 .setVisible(NativeLibrary.getSavestateInfo() != null)
+                             binding.inGameMenu.menu.findItem(
+diff --git a/src/android/app/src/main/jni/native.cpp b/src/android/app/src/main/jni/native.cpp
+index 7a4bc62..8df6e98 100644
+--- a/src/android/app/src/main/jni/native.cpp
++++ b/src/android/app/src/main/jni/native.cpp
+@@ -938,6 +938,36 @@ jboolean Java_org_citra_citra_1emu_NativeLibrary_onTouchEvent([[maybe_unused]] J
+         window->OnTouchEvent(static_cast<int>(x + 0.5), static_cast<int>(y + 0.5), pressed));
+ }
+ 
++jintArray Java_org_citra_citra_1emu_NativeLibrary_onPadTouch(JNIEnv* env,
++                                                             [[maybe_unused]] jobject obj,
++                                                             jfloat x, jfloat y,
++                                                             jboolean pressed) {
++    if (!window) {
++        return nullptr;
++    }
++    const auto& layout = window->GetFramebufferLayout();
++    if (!layout.bottom_screen_enabled) {
++        return nullptr;
++    }
++    auto rect = layout.bottom_screen;
++    if (layout.render_3d_mode == Settings::StereoRenderOption::SideBySide) {
++        rect.left /= 2;
++        rect.right /= 2;
++    }
++    if (rect.right <= rect.left || rect.bottom <= rect.top) {
++        return nullptr;
++    }
++    const jint pos[2] = {
++        static_cast<jint>(rect.left + x * (rect.right - rect.left - 1)),
++        static_cast<jint>(rect.top + y * (rect.bottom - rect.top - 1))};
++    if (pressed) {
++        window->OnTouchEvent(pos[0], pos[1], true);
++    }
++    jintArray result = env->NewIntArray(2);
++    env->SetIntArrayRegion(result, 0, 2, pos);
++    return result;
++}
++
+ void Java_org_citra_citra_1emu_NativeLibrary_onTouchMoved([[maybe_unused]] JNIEnv* env,
+                                                           [[maybe_unused]] jobject obj, jfloat x,
+                                                           jfloat y) {
