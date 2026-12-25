@@ -1,0 +1,232 @@
+diff --git a/src/android/app/src/main/java/org/citra/citra_emu/NativeLibrary.kt b/src/android/app/src/main/java/org/citra/citra_emu/NativeLibrary.kt
+index 978afed..df1da59 100644
+--- a/src/android/app/src/main/java/org/citra/citra_emu/NativeLibrary.kt
++++ b/src/android/app/src/main/java/org/citra/citra_emu/NativeLibrary.kt
+@@ -109,6 +109,9 @@ object NativeLibrary {
+      */
+     external fun onTouchMoved(xAxis: Float, yAxis: Float)
+ 
++    /** x and y are 0..1 across the bottom screen. Returns [pixelX, pixelY, isSecondary]. */
++    external fun onTouchpadEvent(x: Float, y: Float, pressed: Boolean): IntArray?
++
+     /**
+      * Handles touch events on the secondary display.
+      *
+diff --git a/src/android/app/src/main/java/org/citra/citra_emu/features/input/TouchpadController.kt b/src/android/app/src/main/java/org/citra/citra_emu/features/input/TouchpadController.kt
+new file mode 100644
+index 0000000..92699a1
+--- /dev/null
++++ b/src/android/app/src/main/java/org/citra/citra_emu/features/input/TouchpadController.kt
+@@ -0,0 +1,116 @@
++// Copyright Citra Emulator Project / Azahar Emulator Project
++// Licensed under GPLv3 or any later version
++// Refer to the LICENSE.txt file included.
++
++package org.citra.citra_emu.features.input
++
++import android.app.Activity
++import android.graphics.Color
++import android.graphics.drawable.GradientDrawable
++import android.view.InputDevice
++import android.view.MotionEvent
++import android.view.View
++import android.widget.FrameLayout
++import org.citra.citra_emu.NativeLibrary
++import org.citra.citra_emu.utils.Log
++
++/** Maps a captured controller touchpad (or mouse) to the emulated bottom screen. */
++class TouchpadController(private val activity: Activity, private val surface: View) {
++    private var x = 0.5f
++    private var y = 0.5f
++    private var pressed = false
++    private var enabled = true
++    private var lastSource = 0
++
++    private val cursorSize = (12 * activity.resources.displayMetrics.density).toInt()
++    private val cursor = View(activity).apply {
++        background = GradientDrawable().apply {
++            shape = GradientDrawable.OVAL
++            setColor(Color.argb(160, 255, 255, 255))
++            setStroke(2, Color.BLACK)
++        }
++        visibility = View.GONE
++    }
++
++    init {
++        activity.addContentView(cursor, FrameLayout.LayoutParams(cursorSize, cursorSize))
++        surface.isFocusable = true
++        surface.isFocusableInTouchMode = true
++        surface.setOnCapturedPointerListener { _, event -> handle(event) }
++        surface.viewTreeObserver.addOnWindowFocusChangeListener { focused ->
++            if (focused) capture() else release()
++        }
++    }
++
++    fun capture() {
++        if (!enabled) return
++        surface.post {
++            if (enabled && surface.requestFocus()) surface.requestPointerCapture()
++        }
++    }
++
++    fun setEnabled(value: Boolean) {
++        enabled = value
++        if (value) {
++            capture()
++        } else {
++            release()
++            surface.releasePointerCapture()
++        }
++    }
++
++    private fun release() {
++        if (pressed && NativeLibrary.isRunning()) NativeLibrary.onTouchpadEvent(x, y, false)
++        pressed = false
++        cursor.visibility = View.GONE
++    }
++
++    private fun handle(e: MotionEvent): Boolean {
++        if (!NativeLibrary.isRunning()) return false
++        if (e.source != lastSource) {
++            lastSource = e.source
++            Log.info("[Touchpad] source=0x${Integer.toHexString(e.source)} ${e.device?.name}")
++        }
++
++        val absolute = e.isFromSource(InputDevice.SOURCE_TOUCHPAD)
++        if (absolute) {
++            val rx = e.device?.getMotionRange(MotionEvent.AXIS_X, e.source) ?: return false
++            val ry = e.device?.getMotionRange(MotionEvent.AXIS_Y, e.source) ?: return false
++            if (rx.range <= 0f || ry.range <= 0f) return false
++            x = ((e.x - rx.min) / rx.range).coerceIn(0f, 1f)
++            y = ((e.y - ry.min) / ry.range).coerceIn(0f, 1f)
++        } else if (e.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) {
++            x = (x + e.x / 600f).coerceIn(0f, 1f)
++            y = (y + e.y / 450f).coerceIn(0f, 1f)
++        } else {
++            return false
++        }
++
++        val lifted = e.actionMasked == MotionEvent.ACTION_UP ||
++            e.actionMasked == MotionEvent.ACTION_CANCEL
++        val clicked = e.buttonState and MotionEvent.BUTTON_PRIMARY != 0
++        // Touchpad: finger down is a touch. Mouse: click is a touch.
++        val down = if (absolute) {
++            !lifted && e.actionMasked != MotionEvent.ACTION_HOVER_MOVE
++        } else {
++            clicked
++        }
++
++        // Always send the position so the cursor can be placed, even when not touching.
++        val pos = NativeLibrary.onTouchpadEvent(x, y, down)
++        pressed = down
++        if (!absolute && pos != null && pos[2] == 0) showCursor(pos[0], pos[1])
++        return true
++    }
++
++    private fun showCursor(px: Int, py: Int) {
++        val at = IntArray(2)
++        val parentAt = IntArray(2)
++        surface.getLocationInWindow(at)
++        (cursor.parent as View).getLocationInWindow(parentAt)
++        cursor.translationX = (at[0] - parentAt[0] + px - cursorSize / 2).toFloat()
++        cursor.translationY = (at[1] - parentAt[1] + py - cursorSize / 2).toFloat()
++        cursor.visibility = View.VISIBLE
++        cursor.bringToFront()
++    }
++}
+diff --git a/src/android/app/src/main/java/org/citra/citra_emu/fragments/EmulationFragment.kt b/src/android/app/src/main/java/org/citra/citra_emu/fragments/EmulationFragment.kt
+index 096174d..70d32c7 100644
+--- a/src/android/app/src/main/java/org/citra/citra_emu/fragments/EmulationFragment.kt
++++ b/src/android/app/src/main/java/org/citra/citra_emu/fragments/EmulationFragment.kt
+@@ -53,6 +53,7 @@ import com.google.android.material.slider.Slider
+ import java.io.File
+ import kotlinx.coroutines.flow.collectLatest
+ import kotlinx.coroutines.launch
++import org.citra.citra_emu.features.input.TouchpadController
+ import org.citra.citra_emu.CitraApplication
+ import org.citra.citra_emu.EmulationNavigationDirections
+ import org.citra.citra_emu.NativeLibrary
+@@ -199,6 +200,7 @@ class EmulationFragment :
+             return
+         }
+         binding.surfaceEmulation.holder.addCallback(this)
++        touchpad = TouchpadController(requireActivity(), binding.surfaceEmulation)
+         binding.doneControlConfig.setOnClickListener {
+             binding.doneControlConfig.visibility = View.GONE
+             binding.surfaceInputOverlay.setIsInEditMode(false)
+@@ -226,6 +228,7 @@ class EmulationFragment :
+             }
+ 
+             override fun onDrawerOpened(drawerView: View) {
++                touchpad?.setEnabled(false)
+                 binding.drawerLayout.setDrawerLockMode(DrawerLayout.LOCK_MODE_UNLOCKED)
+                 binding.surfaceInputOverlay.isClickable = false
+                 binding.surfaceInputOverlay.isFocusable = false
+@@ -233,6 +236,7 @@ class EmulationFragment :
+             }
+ 
+             override fun onDrawerClosed(drawerView: View) {
++                touchpad?.setEnabled(true)
+                 binding.drawerLayout.setDrawerLockMode(EmulationMenuSettings.drawerLockMode)
+                 binding.surfaceInputOverlay.isClickable = true
+                 binding.surfaceInputOverlay.isFocusable = true
+@@ -511,6 +515,8 @@ class EmulationFragment :
+         setInsets()
+     }
+ 
++    private var touchpad: TouchpadController? = null
++
+     fun isDrawerOpen(): Boolean = binding.drawerLayout.isOpen
+ 
+     private fun togglePause() {
+@@ -523,6 +529,7 @@ class EmulationFragment :
+ 
+     override fun onResume() {
+         super.onResume()
++        if (touchpad != null && !isDrawerOpen()) touchpad?.capture()
+         if (!::emulationState.isInitialized) return
+         if (NativeLibrary.isRunning()) {
+             emulationState.unpause()
+diff --git a/src/android/app/src/main/jni/native.cpp b/src/android/app/src/main/jni/native.cpp
+index 7a4bc62..a4675dc 100644
+--- a/src/android/app/src/main/jni/native.cpp
++++ b/src/android/app/src/main/jni/native.cpp
+@@ -944,6 +944,37 @@ void Java_org_citra_citra_1emu_NativeLibrary_onTouchMoved([[maybe_unused]] JNIEn
+     window->OnTouchMoved((int)x, (int)y);
+ }
+ 
++jintArray Java_org_citra_citra_1emu_NativeLibrary_onTouchpadEvent(JNIEnv* env,
++                                                               [[maybe_unused]] jobject obj,
++                                                               jfloat x, jfloat y,
++                                                               jboolean pressed) {
++    // Use whichever window is showing the bottom screen
++    const bool use_secondary =
++        secondary_window && secondary_window->GetFramebufferLayout().bottom_screen_enabled;
++    auto* target = use_secondary ? secondary_window.get() : window.get();
++    if (!target) {
++        return nullptr;
++    }
++    const auto& layout = target->GetFramebufferLayout();
++    if (!layout.bottom_screen_enabled) {
++        return nullptr;
++    }
++    const auto& screen = layout.bottom_screen;
++    const int divisor =
++        Settings::values.render_3d.GetValue() == Settings::StereoRenderOption::SideBySide ? 2 : 1;
++    const int left = static_cast<int>(screen.left) / divisor;
++    const int right = static_cast<int>(screen.right) / divisor;
++    const int px = left + static_cast<int>(x * (right - left - 1));
++    const int py = static_cast<int>(screen.top) +
++                   static_cast<int>(y * (screen.bottom - screen.top - 1));
++    target->OnTouchEvent(px, py, pressed);
++
++    const jint values[3] = {px, py, use_secondary ? 1 : 0};
++    jintArray result = env->NewIntArray(3);
++    env->SetIntArrayRegion(result, 0, 3, values);
++    return result;
++}
++
+ jboolean Java_org_citra_citra_1emu_NativeLibrary_onSecondaryTouchEvent([[maybe_unused]] JNIEnv* env,
+                                                                        [[maybe_unused]] jobject obj,
+                                                                        jfloat x, jfloat y,
+                                                                        
